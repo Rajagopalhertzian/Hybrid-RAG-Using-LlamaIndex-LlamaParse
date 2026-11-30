@@ -84,5 +84,4 @@ python -m tests.evaluation.eval_rag
 
 ## Documentation
 - [Architecture Deep Dive](docs/architecture.md)
-- [Interview Guide & Talking Points](docs/interview_guide.md)
 - [Production Operations Runbook](docs/runbook.md)
