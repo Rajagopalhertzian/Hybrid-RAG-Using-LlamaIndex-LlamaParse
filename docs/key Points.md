@@ -1,4 +1,4 @@
-# Interview Preparation & Talking Points
+# key Points
 
 Use this guide to walk interviewers through design decisions, trade-offs, and production readiness of the **RAG Document Q&A Platform**.
 
@@ -23,7 +23,7 @@ Use this guide to walk interviewers through design decisions, trade-offs, and pr
 
 ---
 
-## 3. Common Interview Follow-up Questions
+## 3. Common  Follow-ups
 
 ### Q: How do you prevent hallucinations?
 1. **Strict system prompt** instructing the LLM to answer *only* from retrieved excerpts and say *"I don't have enough information"* if absent.
