@@ -1,0 +1,33 @@
+# ============================================================================
+# Dockerfile.ui — Multi-stage React (Vite + TypeScript) + Nginx frontend
+# ============================================================================
+
+# ---------------------------------------------------------------------------
+# Stage 1: Build React SPA
+# ---------------------------------------------------------------------------
+FROM node:20-alpine AS builder
+
+WORKDIR /app
+
+COPY frontend/package.json ./
+RUN npm install
+
+COPY frontend/ ./
+RUN npm run build
+
+# ---------------------------------------------------------------------------
+# Stage 2: Serve static bundle via Nginx + reverse proxy to FastAPI
+# ---------------------------------------------------------------------------
+FROM nginx:1.27-alpine
+
+# Default backend service URL (overridable in Compose or Kubernetes)
+ENV API_UPSTREAM=http://api:8000 \
+    NGINX_ENVSUBST_FILTER=API_UPSTREAM
+
+COPY --from=builder /app/dist /usr/share/nginx/html
+COPY frontend/nginx.conf.template /etc/nginx/templates/default.conf.template
+
+EXPOSE 8501
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
+    CMD wget -qO- http://127.0.0.1:8501/ui-health || exit 1

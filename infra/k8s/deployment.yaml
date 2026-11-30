@@ -1,0 +1,355 @@
+# =============================================================================
+# Kubernetes Manifests — RAG Document Q&A Platform
+# =============================================================================
+# Apply with:
+#   kubectl apply -f infra/k8s/deployment.yaml
+# =============================================================================
+
+# ---------------------------------------------------------------------------
+# Namespace
+# ---------------------------------------------------------------------------
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: rag-doc-qa
+  labels:
+    app.kubernetes.io/part-of: rag-doc-qa
+
+---
+# ---------------------------------------------------------------------------
+# ConfigMap — non-secret configuration
+# ---------------------------------------------------------------------------
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rag-config
+  namespace: rag-doc-qa
+  labels:
+    app.kubernetes.io/part-of: rag-doc-qa
+data:
+  QDRANT_HOST: "qdrant-service"
+  QDRANT_PORT: "6333"
+  QDRANT_COLLECTION: "documents"
+  EMBEDDING_MODEL: "sentence-transformers/all-MiniLM-L6-v2"
+  EMBEDDING_DIMENSION: "384"
+  CHUNK_SIZE: "512"
+  CHUNK_OVERLAP: "50"
+  SIMILARITY_TOP_K: "5"
+  RERANK_TOP_N: "3"
+  REDIS_URL: "redis://redis-service:6379"
+  CACHE_TTL: "3600"
+  JWT_ALGORITHM: "HS256"
+  ACCESS_TOKEN_EXPIRE_MINUTES: "30"
+  LOG_LEVEL: "INFO"
+  GROQ_MODEL: "openai/gpt-oss-120b"
+  LLAMAPARSE_TIER: "cost_effective"
+
+---
+# ---------------------------------------------------------------------------
+# Secret — API keys and credentials (template — fill before applying)
+# ---------------------------------------------------------------------------
+apiVersion: v1
+kind: Secret
+metadata:
+  name: rag-secrets
+  namespace: rag-doc-qa
+  labels:
+    app.kubernetes.io/part-of: rag-doc-qa
+type: Opaque
+stringData:
+  GROQ_API_KEY: "REPLACE_WITH_GROQ_API_KEY"
+  LLAMA_CLOUD_API_KEY: "REPLACE_WITH_LLAMA_CLOUD_API_KEY"
+  JWT_SECRET_KEY: "REPLACE_WITH_STRONG_SECRET_KEY"
+
+---
+# ---------------------------------------------------------------------------
+# API Deployment
+# ---------------------------------------------------------------------------
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rag-api
+  namespace: rag-doc-qa
+  labels:
+    app: rag-api
+    app.kubernetes.io/name: rag-api
+    app.kubernetes.io/part-of: rag-doc-qa
+    app.kubernetes.io/component: backend
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: rag-api
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: rag-api
+        app.kubernetes.io/name: rag-api
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8000"
+        prometheus.io/path: "/metrics"
+    spec:
+      serviceAccountName: default
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1001
+        fsGroup: 1001
+      containers:
+        - name: api
+          image: ghcr.io/your-org/rag-doc-qa/api:IMAGE_TAG
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 8000
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: rag-config
+            - secretRef:
+                name: rag-secrets
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "1000m"
+              memory: "2Gi"
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 30
+          volumeMounts:
+            - name: upload-data
+              mountPath: /app/data/uploads
+      volumes:
+        - name: upload-data
+          emptyDir:
+            sizeLimit: 5Gi
+
+---
+# ---------------------------------------------------------------------------
+# API Service
+# ---------------------------------------------------------------------------
+apiVersion: v1
+kind: Service
+metadata:
+  name: rag-api-service
+  namespace: rag-doc-qa
+  labels:
+    app: rag-api
+    app.kubernetes.io/name: rag-api
+    app.kubernetes.io/part-of: rag-doc-qa
+spec:
+  type: ClusterIP
+  selector:
+    app: rag-api
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http
+      protocol: TCP
+
+---
+# ---------------------------------------------------------------------------
+# UI Deployment
+# ---------------------------------------------------------------------------
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rag-ui
+  namespace: rag-doc-qa
+  labels:
+    app: rag-ui
+    app.kubernetes.io/name: rag-ui
+    app.kubernetes.io/part-of: rag-doc-qa
+    app.kubernetes.io/component: frontend
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: rag-ui
+  template:
+    metadata:
+      labels:
+        app: rag-ui
+        app.kubernetes.io/name: rag-ui
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1001
+      containers:
+        - name: ui
+          image: ghcr.io/your-org/rag-doc-qa/ui:IMAGE_TAG
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 8501
+              protocol: TCP
+          env:
+            - name: API_UPSTREAM
+              value: "http://rag-api-service:8000"
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "64Mi"
+            limits:
+              cpu: "250m"
+              memory: "256Mi"
+          livenessProbe:
+            httpGet:
+              path: /ui-health
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 30
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /ui-health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+
+---
+# ---------------------------------------------------------------------------
+# UI Service
+# ---------------------------------------------------------------------------
+apiVersion: v1
+kind: Service
+metadata:
+  name: rag-ui-service
+  namespace: rag-doc-qa
+  labels:
+    app: rag-ui
+    app.kubernetes.io/name: rag-ui
+    app.kubernetes.io/part-of: rag-doc-qa
+spec:
+  type: ClusterIP
+  selector:
+    app: rag-ui
+  ports:
+    - name: http
+      port: 8501
+      targetPort: http
+      protocol: TCP
+
+---
+# ---------------------------------------------------------------------------
+# Ingress — nginx with TLS
+# ---------------------------------------------------------------------------
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: rag-ingress
+  namespace: rag-doc-qa
+  labels:
+    app.kubernetes.io/part-of: rag-doc-qa
+  annotations:
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/proxy-body-size: "50m"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "180"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "180"
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    cert-manager.io/cluster-issuer: "letsencrypt-prod"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - rag.example.com
+      secretName: rag-tls-secret
+  rules:
+    - host: rag.example.com
+      http:
+        paths:
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: rag-api-service
+                port:
+                  number: 8000
+          - path: /health
+            pathType: Prefix
+            backend:
+              service:
+                name: rag-api-service
+                port:
+                  number: 8000
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: rag-ui-service
+                port:
+                  number: 8501
+
+---
+# ---------------------------------------------------------------------------
+# HorizontalPodAutoscaler — API
+# ---------------------------------------------------------------------------
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: rag-api-hpa
+  namespace: rag-doc-qa
+  labels:
+    app: rag-api
+    app.kubernetes.io/part-of: rag-doc-qa
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: rag-api
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 80
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 60
+      policies:
+        - type: Pods
+          value: 2
+          periodSeconds: 60
+    scaleDown:
+      stabilizationWindowSeconds: 300
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 120

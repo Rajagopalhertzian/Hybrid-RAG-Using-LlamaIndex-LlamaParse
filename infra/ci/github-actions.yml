@@ -1,0 +1,262 @@
+# =============================================================================
+# GitHub Actions CI/CD — RAG Document Q&A Platform
+# =============================================================================
+# Triggers on pushes to main and pull requests.
+# Jobs: lint → test → build → deploy (main only).
+# =============================================================================
+
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  PYTHON_VERSION: "3.11"
+  REGISTRY: ghcr.io
+  IMAGE_PREFIX: ${{ github.repository }}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# ---------------------------------------------------------------------------
+# Jobs
+# ---------------------------------------------------------------------------
+jobs:
+
+  # -------------------------------------------------------------------------
+  # 1. Lint — ruff + mypy
+  # -------------------------------------------------------------------------
+  lint:
+    name: "🔍 Lint"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Cache pip
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ hashFiles('pyproject.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-
+
+      - name: Install dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install ".[dev]"
+
+      - name: Run ruff check
+        run: ruff check src/ tests/ --output-format=github
+
+      - name: Run ruff format check
+        run: ruff format --check src/ tests/
+
+      - name: Run mypy
+        run: mypy src/ --ignore-missing-imports
+
+  # -------------------------------------------------------------------------
+  # 1b. Frontend build & typecheck (React + TypeScript)
+  # -------------------------------------------------------------------------
+  frontend:
+    name: "⚛️ Frontend Build"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install and build React UI
+        working-directory: frontend
+        run: |
+          npm install
+          npm run build
+
+  # -------------------------------------------------------------------------
+  # 2. Test — pytest with coverage + Qdrant service container
+  # -------------------------------------------------------------------------
+  test:
+    name: "🧪 Test"
+    runs-on: ubuntu-latest
+    needs: lint
+
+    services:
+      qdrant:
+        image: qdrant/qdrant:latest
+        ports:
+          - 6333:6333
+        options: >-
+          --health-cmd "curl -f http://localhost:6333/healthz || exit 1"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+          --health-start-period 10s
+
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Cache pip
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ hashFiles('pyproject.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install ".[dev]"
+
+      - name: Run tests with coverage
+        env:
+          QDRANT_HOST: localhost
+          QDRANT_PORT: 6333
+          REDIS_URL: redis://localhost:6379
+          JWT_SECRET_KEY: test-secret-key
+          GROQ_API_KEY: test-key
+          LLAMA_CLOUD_API_KEY: test-key
+        run: |
+          pytest \
+            --cov=src \
+            --cov-report=term-missing \
+            --cov-report=xml:coverage.xml \
+            --junitxml=test-results.xml \
+            -v
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: coverage.xml
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results
+          path: test-results.xml
+
+  # -------------------------------------------------------------------------
+  # 3. Build — Docker images
+  # -------------------------------------------------------------------------
+  build:
+    name: "🐳 Build Docker"
+    runs-on: ubuntu-latest
+    needs: [test, frontend]
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to container registry
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build API image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: infra/docker/Dockerfile.api
+          push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/api:latest
+            ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/api:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build UI image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: infra/docker/Dockerfile.ui
+          push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/ui:latest
+            ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/ui:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # -------------------------------------------------------------------------
+  # 4. Deploy — staging (main branch only)
+  # -------------------------------------------------------------------------
+  deploy:
+    name: "🚀 Deploy Staging"
+    runs-on: ubuntu-latest
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    environment: staging
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up kubectl
+        uses: azure/setup-kubectl@v4
+        with:
+          version: "v1.29.0"
+
+      - name: Configure kubeconfig
+        run: |
+          echo "⚠️  Configure your cluster credentials here."
+          echo "    Example: aws eks update-kubeconfig --name staging-cluster"
+          # Placeholder — replace with real credential setup
+          echo "${{ secrets.KUBE_CONFIG }}" | base64 -d > $HOME/.kube/config || true
+
+      - name: Update image tags in manifests
+        run: |
+          cd infra/k8s
+          sed -i "s|IMAGE_TAG|${{ github.sha }}|g" deployment.yaml
+          echo "✅ Manifests updated with image tag ${{ github.sha }}"
+
+      - name: Apply Kubernetes manifests
+        run: |
+          echo "⚠️  Deploying to staging (placeholder)."
+          echo "    kubectl apply -f infra/k8s/"
+          # kubectl apply -f infra/k8s/
+
+      - name: Verify deployment
+        run: |
+          echo "⚠️  Verifying deployment (placeholder)."
+          echo "    kubectl rollout status deployment/rag-api -n rag-doc-qa"
+          # kubectl rollout status deployment/rag-api -n rag-doc-qa --timeout=120s

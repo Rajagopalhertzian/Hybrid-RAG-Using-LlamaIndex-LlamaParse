@@ -1,0 +1,83 @@
+# ============================================================================
+# Dockerfile.api — Multi-stage build for the FastAPI RAG API
+# ============================================================================
+# Build:
+#   docker build -f infra/docker/Dockerfile.api -t rag-doc-qa-api .
+# Run:
+#   docker run -p 8000:8000 --env-file .env rag-doc-qa-api
+# ============================================================================
+
+# ---------------------------------------------------------------------------
+# Stage 1: Builder — install Python dependencies
+# ---------------------------------------------------------------------------
+FROM python:3.11-slim AS builder
+
+# System packages needed for building native extensions
+# (sentence-transformers, cryptography, etc.)
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        build-essential \
+        gcc \
+        g++ \
+        libffi-dev \
+        libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /build
+
+# Copy dependency manifest & README first so Python deps stay cached across src/ edits
+COPY pyproject.toml README.md ./
+
+# Install production dependencies into a virtual-env (CPU-only PyTorch keeps image ~4x smaller)
+RUN mkdir -p src && touch src/__init__.py && \
+    python -m venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
+RUN pip install --no-cache-dir --upgrade pip setuptools wheel && \
+    pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch && \
+    pip install --no-cache-dir .
+
+# Copy real source into /app (runtime imports /app/src via PYTHONPATH=/app)
+COPY src/ ./src/
+
+# ---------------------------------------------------------------------------
+# Stage 2: Runtime — slim image with only what's needed
+# ---------------------------------------------------------------------------
+FROM python:3.11-slim AS runtime
+
+# Install minimal runtime system deps
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        libgomp1 \
+        curl \
+    && rm -rf /var/lib/apt/lists/*
+
+# Copy virtual-env from builder
+COPY --from=builder /opt/venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH" \
+    PYTHONPATH="/app" \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1
+
+# Create non-root user
+RUN groupadd --gid 1001 appuser && \
+    useradd  --uid 1001 --gid appuser --create-home appuser
+
+WORKDIR /app
+
+# Copy application source
+COPY src/ ./src/
+COPY pyproject.toml README.md ./
+
+# Create data & cache directories (ensures named Docker volumes inherit appuser ownership)
+RUN mkdir -p data/uploads data/registry data/qdrant_local /home/appuser/.cache/huggingface /home/appuser/.cache/llama_index && \
+    chown -R appuser:appuser /app /home/appuser/.cache
+
+# Switch to non-root user
+USER appuser
+
+EXPOSE 8000
+
+HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=5 \
+    CMD curl -f http://localhost:8000/health || exit 1
+
+CMD ["uvicorn", "src.api.main:app", "--host", "0.0.0.0", "--port", "8000"]
